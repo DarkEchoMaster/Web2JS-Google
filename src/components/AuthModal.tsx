@@ -1,10 +1,11 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent, type MouseEvent } from 'react';
 import {
   createUserWithEmailAndPassword,
   sendEmailVerification,
   signInWithEmailAndPassword,
 } from 'firebase/auth';
 import { Lock, X } from 'lucide-react';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   signInWithSocialProvider,
   auth,
@@ -21,17 +22,35 @@ interface AuthModalProps {
   onSuccess?: () => void;
 }
 
-function mapAuthError(err: unknown): string {
+const PROVIDER_LABELS: Record<SocialAuthProviderId | 'email', string> = {
+  google: 'Google',
+  github: 'GitHub',
+  apple: 'Apple',
+  twitter: 'X (Twitter)',
+  email: 'Email/Password',
+};
+
+function mapAuthError(err: unknown, provider: SocialAuthProviderId | 'email'): string {
   const code = (err as { code?: string })?.code || '';
+  const label = PROVIDER_LABELS[provider];
+  const projectId = firebaseConfig.projectId || 'your Firebase project';
+  const currentHost =
+    typeof window !== 'undefined' && window.location.hostname
+      ? window.location.hostname
+      : 'this domain';
+
   switch (code) {
     case 'auth/popup-closed-by-user':
-      return 'Sign-in was closed before finishing.';
+    case 'auth/cancelled-popup-request':
+      return 'Sign-in window was closed before finishing. Please try again.';
     case 'auth/popup-blocked':
-      return 'Your browser blocked the sign-in window. Please allow popups and try again.';
+      return 'Your browser blocked the sign-in window. Allow pop-ups for this site and try again.';
     case 'auth/operation-not-allowed':
-      return 'Enable this provider in Firebase Console (Authentication → Sign-in method). Google and Email sign-in are ready now.';
+      return `${label} sign-in is not enabled yet. In Firebase Console (${projectId}) → Authentication → Sign-in method, turn on ${label}. Only Google sign-in is enabled automatically.`;
     case 'auth/unauthorized-domain':
-      return 'Add this site domain in Firebase Console (Authentication → Settings → Authorized domains) to enable popup login.';
+      return `Add “${currentHost}” to Firebase Console (${projectId}) → Authentication → Settings → Authorized domains to allow login on this URL.`;
+    case 'auth/network-request-failed':
+      return 'Could not reach the sign-in service. Check your connection and try again.';
     case 'auth/account-exists-with-different-credential':
       return 'An account already exists with this email using a different sign-in provider. Sign in with your original method.';
     case 'auth/email-already-in-use':
@@ -85,7 +104,10 @@ export function AuthModal({
     onClose();
   }
 
-  async function runSocial(provider: SocialAuthProviderId) {
+  async function runSocial(provider: SocialAuthProviderId, e?: MouseEvent<HTMLButtonElement>) {
+    e?.preventDefault();
+    e?.stopPropagation();
+    if (busy !== null) return;
     setError(null);
     setNotice(null);
     setBusy(provider);
@@ -94,7 +116,7 @@ export function AuthModal({
       onSuccess?.();
       resetAndClose();
     } catch (err) {
-      setError(mapAuthError(err));
+      setError(mapAuthError(err, provider));
     } finally {
       setBusy(null);
     }
@@ -102,6 +124,11 @@ export function AuthModal({
 
   async function handleEmailSubmit(e: FormEvent) {
     e.preventDefault();
+    e.stopPropagation();
+    if (notice) {
+      resetAndClose();
+      return;
+    }
     setError(null);
     setNotice(null);
 
@@ -129,7 +156,7 @@ export function AuthModal({
         resetAndClose();
       }
     } catch (err) {
-      setError(mapAuthError(err));
+      setError(mapAuthError(err, 'email'));
     } finally {
       setBusy(null);
     }
@@ -175,7 +202,7 @@ export function AuthModal({
         <div className="space-y-2.5">
           <button
             type="button"
-            onClick={() => void runSocial('google')}
+            onClick={(e) => void runSocial('google', e)}
             disabled={busy !== null}
             className="w-full h-11 rounded-[10px] border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#0D0D0D] hover:bg-neutral-100 dark:hover:bg-neutral-900 px-5 flex items-center justify-center relative text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
           >
@@ -202,7 +229,7 @@ export function AuthModal({
 
           <button
             type="button"
-            onClick={() => void runSocial('github')}
+            onClick={(e) => void runSocial('github', e)}
             disabled={busy !== null}
             className="w-full h-11 rounded-[10px] border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#0D0D0D] hover:bg-neutral-100 dark:hover:bg-neutral-900 px-5 flex items-center justify-center relative text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
           >
@@ -214,7 +241,7 @@ export function AuthModal({
 
           <button
             type="button"
-            onClick={() => void runSocial('apple')}
+            onClick={(e) => void runSocial('apple', e)}
             disabled={busy !== null}
             className="w-full h-11 rounded-[10px] border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#0D0D0D] hover:bg-neutral-100 dark:hover:bg-neutral-900 px-5 flex items-center justify-center relative text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
           >
@@ -226,7 +253,7 @@ export function AuthModal({
 
           <button
             type="button"
-            onClick={() => void runSocial('twitter')}
+            onClick={(e) => void runSocial('twitter', e)}
             disabled={busy !== null}
             className="w-full h-11 rounded-[10px] border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#0D0D0D] hover:bg-neutral-100 dark:hover:bg-neutral-900 px-5 flex items-center justify-center relative text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
           >
@@ -244,19 +271,36 @@ export function AuthModal({
         </div>
 
         <form onSubmit={handleEmailSubmit} className="space-y-3">
-          <label className="block text-xs font-semibold">
-            Email
+          <div className="block text-xs font-semibold">
+            <div className="flex items-center justify-between">
+              <label htmlFor="auth-email-input">Email</label>
+              {step === 'password' && !notice && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStep('email');
+                    setPassword('');
+                    setError(null);
+                  }}
+                  className="text-[11px] font-medium text-neutral-500 hover:text-black dark:hover:text-white underline underline-offset-2 cursor-pointer"
+                >
+                  Change
+                </button>
+              )}
+            </div>
             <input
+              id="auth-email-input"
               type="email"
               required
+              readOnly={Boolean(notice)}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="name@example.com"
-              className="mt-1.5 w-full h-11 rounded-[10px] border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black px-3.5 text-sm font-normal placeholder:text-neutral-400 focus:outline-none focus:border-black dark:focus:border-white"
+              className="mt-1.5 w-full h-11 rounded-[10px] border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black px-3.5 text-sm font-normal placeholder:text-neutral-400 focus:outline-none focus:border-black dark:focus:border-white read-only:opacity-70"
             />
-          </label>
+          </div>
 
-          {step === 'password' && (
+          {step === 'password' && !notice && (
             <label className="block text-xs font-semibold">
               Password
               <input
@@ -283,19 +327,29 @@ export function AuthModal({
             </p>
           )}
 
-          <button
-            type="submit"
-            disabled={busy !== null}
-            className="primary-btn w-full h-11 text-sm font-semibold cursor-pointer disabled:opacity-60"
-          >
-            {busy === 'email'
-              ? 'Please wait...'
-              : step === 'email'
-              ? 'Continue'
-              : mode === 'signup'
-              ? 'Create account'
-              : 'Log in'}
-          </button>
+          {notice ? (
+            <button
+              type="button"
+              onClick={resetAndClose}
+              className="primary-btn w-full h-11 text-sm font-semibold cursor-pointer"
+            >
+              Continue to web2js
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={busy !== null}
+              className="primary-btn w-full h-11 text-sm font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {busy === 'email'
+                ? 'Please wait...'
+                : step === 'email'
+                ? 'Continue'
+                : mode === 'signup'
+                ? 'Create account'
+                : 'Log in'}
+            </button>
+          )}
         </form>
 
         <div className="mt-6 text-center text-sm text-neutral-500">

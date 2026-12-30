@@ -1,6 +1,17 @@
-import { useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ArrowUp, Plus } from 'lucide-react';
 import type { NeonAccentId } from '../types.ts';
+
+const PROMPT_IDEAS = [
+  'A minimalist specialty coffee roastery with a tasting menu and subscription checkout...',
+  'An indie trading card pack opener with holographic reveals and a saved binder...',
+  'A modern architecture studio portfolio with full-screen project case studies...',
+  'A neighborhood sourdough bakery with daily bake schedule and pre-order form...',
+  'A boutique Pilates studio website with class schedule and Google Calendar booking...',
+  'A personal finance tracker dashboard with budgets, goals, and clean charts...',
+  'A retro browser arcade hub with playable mini-games and local high scores...',
+  'A wedding photographer portfolio with filtered galleries and inquiry form...',
+];
 
 interface LandingViewProps {
   onGenerateFromPrompt: (prompt: string, accent: NeonAccentId) => void;
@@ -17,6 +28,24 @@ export function LandingView({
 }: LandingViewProps) {
   const [prompt, setPrompt] = useState('');
   const [accent] = useState<NeonAccentId>('cyan');
+  const [ideaIndex, setIdeaIndex] = useState(0);
+  const [ideaVisible, setIdeaVisible] = useState(true);
+
+  useEffect(() => {
+    if (prompt.length > 0) return;
+    let swapTimer: number | undefined;
+    const cycleTimer = window.setInterval(() => {
+      setIdeaVisible(false);
+      swapTimer = window.setTimeout(() => {
+        setIdeaIndex((prev) => (prev + 1) % PROMPT_IDEAS.length);
+        setIdeaVisible(true);
+      }, 420);
+    }, 3600);
+    return () => {
+      window.clearInterval(cycleTimer);
+      if (swapTimer !== undefined) window.clearTimeout(swapTimer);
+    };
+  }, [prompt.length]);
 
   function submitPrompt() {
     const cleaned = prompt.trim();
@@ -52,15 +81,26 @@ export function LandingView({
         {/* Minimal B&W 10px Composer */}
         <form onSubmit={handleSubmit} className="mt-9 text-left">
           <div className="composer-shadow rounded-[10px] bg-white dark:bg-[#0A0A0A] border border-black/15 dark:border-white/15 p-4 sm:p-5">
-            <textarea
-              rows={3}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Describe the website you want to build..."
-              aria-label="Describe the website you want to build"
-              className="w-full resize-none bg-transparent text-[15px] sm:text-base text-black dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none leading-relaxed"
-            />
+            <div className="relative">
+              {prompt.length === 0 && (
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none select-none absolute inset-0 text-[15px] sm:text-base leading-relaxed text-neutral-400 dark:text-neutral-500 transition-opacity duration-500 ease-in-out motion-reduce:transition-none ${
+                    ideaVisible ? 'opacity-100' : 'opacity-0'
+                  }`}
+                >
+                  {PROMPT_IDEAS[ideaIndex]}
+                </span>
+              )}
+              <textarea
+                rows={3}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={handleKeyDown}
+                aria-label="Describe the website you want to build"
+                className="relative z-10 w-full resize-none bg-transparent text-[15px] sm:text-base text-black dark:text-white focus:outline-none leading-relaxed"
+              />
+            </div>
 
             <div className="mt-3 pt-3 border-t border-neutral-100 dark:border-neutral-900 flex items-center justify-between gap-3">
               <button

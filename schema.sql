@@ -136,12 +136,16 @@ CREATE TABLE IF NOT EXISTS oauth_connections (
 
 CREATE TABLE IF NOT EXISTS generation_jobs (
   id TEXT PRIMARY KEY,
+  site_id TEXT NOT NULL DEFAULT '',
+  site_slug TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'error')),
   progress_json TEXT NOT NULL DEFAULT '[]',
   result_json TEXT,
   error_message TEXT,
+  error_detail TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs (created_at);
+CREATE INDEX IF NOT EXISTS idx_generation_jobs_site ON generation_jobs (site_id, site_slug, created_at DESC);

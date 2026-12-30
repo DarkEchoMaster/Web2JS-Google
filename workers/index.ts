@@ -14,6 +14,12 @@
  * - Google Gemini website generation via `env.GEMINI_API_KEY`
  */
 
+import {
+  runWorkerFreeformBuild,
+  validateGenerateRequest,
+  type GeneratedBuildResult,
+} from './generate.ts';
+
 interface D1Result<T = Record<string, unknown>> {
   results?: T[];
   success: boolean;
@@ -504,15 +510,109 @@ const D1_SCHEMA_STATEMENTS = [
   )`,
   `CREATE TABLE IF NOT EXISTS generation_jobs (
     id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL DEFAULT '',
+    site_slug TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'error')),
     progress_json TEXT NOT NULL DEFAULT '[]',
     result_json TEXT,
     error_message TEXT,
+    error_detail TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs (created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_generation_jobs_site ON generation_jobs (site_id, site_slug, created_at DESC)`,
 ];
+
+const D1_MIGRATION_ALTERS = [
+  `ALTER TABLE generation_jobs ADD COLUMN site_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE generation_jobs ADD COLUMN site_slug TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE generation_jobs ADD COLUMN error_detail TEXT`,
+];
+
+const JOB_TTL_MS = 2 * 60 * 60 * 1000;
+
+interface WorkerJobRecord {
+  id: string;
+  siteId: string;
+  siteSlug: string;
+  status: 'running' | 'complete' | 'error';
+  progress: Array<{ stage: string; detail: string }>;
+  result?: GeneratedBuildResult;
+  error?: string;
+  detail?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const memoryJobsFallback = new Map<string, WorkerJobRecord>();
+
+async function upsertJobRecord(db: D1Database | undefined, job: WorkerJobRecord): Promise<void> {
+  if (!db) {
+    memoryJobsFallback.set(job.id, job);
+    return;
+  }
+  await db
+    .prepare(
+      `INSERT INTO generation_jobs (id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         progress_json = excluded.progress_json,
+         result_json = excluded.result_json,
+         error_message = excluded.error_message,
+         error_detail = excluded.error_detail,
+         updated_at = excluded.updated_at`
+    )
+    .bind(
+      job.id,
+      job.siteId,
+      job.siteSlug,
+      job.status,
+      JSON.stringify(job.progress),
+      job.result ? JSON.stringify(job.result) : null,
+      job.error || null,
+      job.detail || null,
+      job.createdAt,
+      job.updatedAt
+    )
+    .run()
+    .catch(() => {
+      memoryJobsFallback.set(job.id, job);
+    });
+}
+
+function rowToJobRecord(row: Record<string, unknown>): WorkerJobRecord {
+  let progress: Array<{ stage: string; detail: string }> = [];
+  if (typeof row.progress_json === 'string' && row.progress_json) {
+    try {
+      const parsed = JSON.parse(row.progress_json);
+      if (Array.isArray(parsed)) progress = parsed;
+    } catch {
+      progress = [];
+    }
+  }
+  let result: GeneratedBuildResult | undefined;
+  if (typeof row.result_json === 'string' && row.result_json) {
+    try {
+      result = JSON.parse(row.result_json) as GeneratedBuildResult;
+    } catch {
+      result = undefined;
+    }
+  }
+  return {
+    id: String(row.id || ''),
+    siteId: String(row.site_id || ''),
+    siteSlug: String(row.site_slug || ''),
+    status: (row.status === 'complete' || row.status === 'error' ? row.status : 'running') as WorkerJobRecord['status'],
+    progress,
+    result,
+    error: typeof row.error_message === 'string' ? row.error_message : undefined,
+    detail: typeof row.error_detail === 'string' ? row.error_detail : undefined,
+    createdAt: Number(row.created_at || Date.now()),
+    updatedAt: Number(row.updated_at || Date.now()),
+  };
+}
 
 let d1SchemaInitPromise: Promise<boolean> | null = null;
 
@@ -527,6 +627,10 @@ function ensureD1Schema(db: D1Database | undefined): Promise<boolean> {
           for (const sql of D1_SCHEMA_STATEMENTS) {
             await db.prepare(sql).run();
           }
+        }
+        // Best-effort migrations for pre-existing generation_jobs tables created without site columns.
+        for (const alterSql of D1_MIGRATION_ALTERS) {
+          await db.prepare(alterSql).run().catch(() => undefined);
         }
         return true;
       } catch {
@@ -602,10 +706,270 @@ export default {
         d1Bound: Boolean(env.DB),
         d1Connected: d1Ready,
         schemaInitialized,
+        aiConfigured: Boolean((env.GEMINI_API_KEY || '').trim()),
         baseHostDomain,
         expectedCname,
         aRecordsConfigured: expectedARecords.length > 0,
       });
+    }
+
+    // 1b. Native Cloudflare Worker AI website generation & editing (zero Node.js)
+    if (path === '/api/generate/start' && request.method === 'POST') {
+      const rawBody = await request.json().catch(() => null);
+      const parsed = validateGenerateRequest(rawBody);
+      if (!parsed.ok) {
+        return json({ error: parsed.error }, 400);
+      }
+      if (!(env.GEMINI_API_KEY || '').trim()) {
+        return json(
+          {
+            error:
+              'GEMINI_API_KEY is not configured on this Cloudflare Worker yet. Add it under Workers & Pages → web2js-google → Settings → Variables and Secrets.',
+          },
+          503
+        );
+      }
+
+      const now = Date.now();
+      const jobId = `job_${randomHex(8)}`;
+      const job: WorkerJobRecord = {
+        id: jobId,
+        siteId: parsed.data.siteId || '',
+        siteSlug: parsed.data.siteSlug || '',
+        status: 'running',
+        progress: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await upsertJobRecord(env.DB, job);
+      if (env.DB) {
+        ctx.waitUntil(
+          env.DB.prepare(`DELETE FROM generation_jobs WHERE created_at < ?`)
+            .bind(now - JOB_TTL_MS)
+            .run()
+            .catch(() => undefined)
+        );
+      }
+
+      const workPromise = runWorkerFreeformBuild(parsed.data, env, async (stage, detail) => {
+        job.progress.push({ stage, detail });
+        job.updatedAt = Date.now();
+        await upsertJobRecord(env.DB, job);
+      })
+        .then(async (result) => {
+          job.status = 'complete';
+          job.result = result;
+          job.updatedAt = Date.now();
+          await upsertJobRecord(env.DB, job);
+        })
+        .catch(async (err: unknown) => {
+          const message = err instanceof Error ? err.message : 'Generation error';
+          job.status = 'error';
+          job.error = 'Build unsuccessful. Please try again or simplify your request.';
+          job.detail = message;
+          job.updatedAt = Date.now();
+          await upsertJobRecord(env.DB, job);
+        });
+
+      ctx.waitUntil(workPromise);
+      return json({ jobId, siteId: job.siteId || null }, 202, { 'Cache-Control': 'no-store' });
+    }
+
+    const jobStatusMatch = path.match(/^\/api\/generate\/status\/([^/]+)$/);
+    if (jobStatusMatch && request.method === 'GET') {
+      const jobId = decodeURIComponent(jobStatusMatch[1]);
+      let job: WorkerJobRecord | null = null;
+      if (env.DB) {
+        const row = await env.DB.prepare(
+          `SELECT id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at
+           FROM generation_jobs WHERE id = ? LIMIT 1`
+        )
+          .bind(jobId)
+          .first<Record<string, unknown>>()
+          .catch(() => null);
+        if (row) job = rowToJobRecord(row);
+      }
+      if (!job) {
+        job = memoryJobsFallback.get(jobId) || null;
+      }
+      if (!job) {
+        return json({ error: 'Build job expired or not found.' }, 404, { 'Cache-Control': 'no-store' });
+      }
+      return json(
+        {
+          jobId: job.id,
+          siteId: job.siteId || null,
+          siteSlug: job.siteSlug || null,
+          status: job.status,
+          progress: job.progress,
+          updatedAt: job.updatedAt,
+          ...(job.status === 'complete' ? { result: job.result } : {}),
+          ...(job.status === 'error' ? { error: job.error, detail: job.detail } : {}),
+        },
+        200,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    if (path === '/api/generate/latest' && request.method === 'GET') {
+      const siteId = (url.searchParams.get('siteId') || '').trim().slice(0, 100);
+      const siteSlug = (url.searchParams.get('siteSlug') || '').trim().toLowerCase().slice(0, 48);
+      if (!siteId && !siteSlug) {
+        return json({ error: 'Provide siteId or siteSlug.' }, 400);
+      }
+      let latest: WorkerJobRecord | null = null;
+      if (env.DB) {
+        const row = siteId && siteSlug
+          ? await env.DB.prepare(
+              `SELECT id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at
+               FROM generation_jobs
+               WHERE (site_id = ? OR site_slug = ?) AND created_at >= ?
+               ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(siteId, siteSlug, Date.now() - JOB_TTL_MS)
+              .first<Record<string, unknown>>()
+              .catch(() => null)
+          : siteId
+          ? await env.DB.prepare(
+              `SELECT id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at
+               FROM generation_jobs
+               WHERE site_id = ? AND created_at >= ?
+               ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(siteId, Date.now() - JOB_TTL_MS)
+              .first<Record<string, unknown>>()
+              .catch(() => null)
+          : await env.DB.prepare(
+              `SELECT id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at
+               FROM generation_jobs
+               WHERE site_slug = ? AND created_at >= ?
+               ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(siteSlug, Date.now() - JOB_TTL_MS)
+              .first<Record<string, unknown>>()
+              .catch(() => null);
+        if (row) latest = rowToJobRecord(row);
+      }
+      if (!latest) {
+        for (const candidate of memoryJobsFallback.values()) {
+          if (candidate.createdAt < Date.now() - JOB_TTL_MS) continue;
+          const match = (siteId && candidate.siteId === siteId) || (siteSlug && candidate.siteSlug === siteSlug);
+          if (!match) continue;
+          if (!latest || candidate.createdAt > latest.createdAt) latest = candidate;
+        }
+      }
+      if (!latest) {
+        return json({ found: false }, 200, { 'Cache-Control': 'no-store' });
+      }
+      return json(
+        {
+          found: true,
+          jobId: latest.id,
+          siteId: latest.siteId || null,
+          siteSlug: latest.siteSlug || null,
+          status: latest.status,
+          progress: latest.progress,
+          createdAt: latest.createdAt,
+          updatedAt: latest.updatedAt,
+          ...(latest.status === 'complete' ? { result: latest.result } : {}),
+          ...(latest.status === 'error' ? { error: latest.error, detail: latest.detail } : {}),
+        },
+        200,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    if (path === '/api/generate' && request.method === 'POST') {
+      const rawBody = await request.json().catch(() => null);
+      const parsed = validateGenerateRequest(rawBody);
+      if (!parsed.ok) {
+        return json({ error: parsed.error }, 400);
+      }
+      if (!parsed.data.stream) {
+        try {
+          const result = await runWorkerFreeformBuild(parsed.data, env, () => undefined);
+          return json(result);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Generation error';
+          return json(
+            { error: 'Build unsuccessful. Please try again or simplify your request.', detail: message },
+            502
+          );
+        }
+      }
+
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+      const writeEvent = async (payload: Record<string, unknown>) => {
+        try {
+          await writer.write(encoder.encode(`${JSON.stringify(payload)}\n`));
+        } catch {
+          // Client closed stream
+        }
+      };
+
+      const streamTask = (async () => {
+        try {
+          const result = await runWorkerFreeformBuild(parsed.data, env, async (stage, detail) => {
+            await writeEvent({ type: 'progress', stage, detail });
+          });
+          await writeEvent({ type: 'complete', ...result });
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Generation error';
+          await writeEvent({
+            type: 'error',
+            error: 'Build unsuccessful. Please try again or simplify your request.',
+            detail: message,
+          });
+        } finally {
+          await writer.close().catch(() => undefined);
+        }
+      })();
+      ctx.waitUntil(streamTask);
+
+      return new Response(readable, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+
+    // 1c. Generic contact form submissions endpoint (used by published sites)
+    if (path === '/api/submissions' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        slug?: string;
+        name?: string;
+        email?: string;
+        message?: string;
+      };
+      const slug = String(body.slug || 'default-site')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '')
+        .slice(0, 48) || 'default-site';
+      const id = `sub_${randomHex(8)}`;
+      if (env.DB) {
+        await env.DB.prepare(
+          `INSERT INTO site_collections (id, site_slug, collection, payload_json) VALUES (?, ?, ?, ?)`
+        )
+          .bind(
+            id,
+            slug,
+            'form_contact',
+            JSON.stringify({
+              name: String(body.name || '').slice(0, 120),
+              email: String(body.email || '').slice(0, 180),
+              message: String(body.message || '').slice(0, 2000),
+            })
+          )
+          .run()
+          .catch(() => undefined);
+      }
+      return json({ ok: true, id });
     }
 
     // 2. Domain DNS configuration endpoint
