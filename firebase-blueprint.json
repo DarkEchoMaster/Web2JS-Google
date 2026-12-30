@@ -1,0 +1,140 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account record storing display info and plan tier.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 160 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "plan": { "type": "string", "enum": ["free", "pro", "studio"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "photoURL", "plan", "createdAt", "updatedAt"]
+    },
+    "Website": {
+      "title": "Website",
+      "description": "A user-owned website built in web2js with drag-and-drop blocks and compiled source code.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^[a-z0-9](?:[a-z0-9-]{1,46}[a-z0-9])?$" },
+        "description": { "type": "string", "maxLength": 300 },
+        "modelPreset": { "type": "string", "enum": ["gemini-helium", "gemini-3.5-flash-lite", "chatgpt-luna"] },
+        "themeAccent": { "type": "string", "enum": ["cyan", "violet", "magenta", "lime", "amber"] },
+        "darkTheme": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "visibility": { "type": "string", "enum": ["public", "unlisted"] },
+        "folder": { "type": "string", "maxLength": 40 },
+        "customDomain": { "type": "string", "maxLength": 120 },
+        "domainVerified": { "type": "boolean" },
+        "cloudflareProxied": { "type": "boolean" },
+        "blocksCount": { "type": "number" },
+        "blocks": { "type": "array", "description": "Bounded list of up to 30 website section maps." },
+        "htmlCode": { "type": "string", "maxLength": 150000 },
+        "cssCode": { "type": "string", "maxLength": 60000 },
+        "jsCode": { "type": "string", "maxLength": 120000 },
+        "viewsCount": { "type": "number" },
+        "uniqueVisitors": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "slug",
+        "description",
+        "modelPreset",
+        "themeAccent",
+        "darkTheme",
+        "status",
+        "customDomain",
+        "domainVerified",
+        "cloudflareProxied",
+        "blocksCount",
+        "blocks",
+        "htmlCode",
+        "cssCode",
+        "jsCode",
+        "viewsCount",
+        "uniqueVisitors",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubdomainReservation": {
+      "title": "SubdomainReservation",
+      "description": "Unique ownership record for a <slug>.web2js.com subdomain.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^[a-z0-9](?:[a-z0-9-]{1,46}[a-z0-9])?$" },
+        "siteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "siteId", "ownerId", "createdAt"]
+    },
+    "SiteAnalyticsDay": {
+      "title": "SiteAnalyticsDay",
+      "description": "Daily traffic and referrer roll-up metrics for a single deployed website.",
+      "type": "object",
+      "properties": {
+        "dayKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "siteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "views": { "type": "number" },
+        "visitors": { "type": "number" },
+        "desktopViews": { "type": "number" },
+        "mobileViews": { "type": "number" },
+        "tabletViews": { "type": "number" },
+        "directHits": { "type": "number" },
+        "organicHits": { "type": "number" },
+        "socialHits": { "type": "number" },
+        "referralHits": { "type": "number" },
+        "avgDurationSec": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "dayKey",
+        "siteId",
+        "ownerId",
+        "views",
+        "visitors",
+        "desktopViews",
+        "mobileViews",
+        "tabletViews",
+        "directHits",
+        "organicHits",
+        "socialHits",
+        "referralHits",
+        "avgDurationSec",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile and PII document."
+    },
+    "/sites/{siteId}": {
+      "schema": { "$ref": "#/entities/Website" },
+      "description": "Websites created and managed by authenticated users."
+    },
+    "/subdomains/{slug}": {
+      "schema": { "$ref": "#/entities/SubdomainReservation" },
+      "description": "Unique <slug>.web2js.com subdomain reservations."
+    },
+    "/sites/{siteId}/analytics/{dayKey}": {
+      "schema": { "$ref": "#/entities/SiteAnalyticsDay" },
+      "description": "Daily analytics buckets scoped to the owning site."
+    }
+  }
+}

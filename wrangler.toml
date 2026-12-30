@@ -1,0 +1,45 @@
+name = "web2js"
+main = "workers/index.ts"
+compatibility_date = "2026-01-01"
+
+# Serve the built Vite React SPA directly from Cloudflare Workers Static Assets
+# (also compatible with Cloudflare Pages via functions/api/[[path]].ts).
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
+
+[vars]
+BASE_HOST_DOMAIN = "web2js.com"
+EDGE_CNAME_TARGET = "edge.web2js.com"
+# Optional comma-separated IPv4 addresses for apex A-record domain verification.
+# Example: EDGE_A_RECORDS = "198.51.100.10,198.51.100.11"
+EDGE_A_RECORDS = ""
+# Public origin URL used to construct exact OAuth callback redirect_uri values.
+APP_URL = "https://web2js.com"
+
+# Initialize schema.sql on the bound D1 database:
+#   npx wrangler d1 execute web2js --local --file=./schema.sql
+#   npx wrangler d1 execute web2js --remote --file=./schema.sql
+# (The Worker also auto-initializes missing tables on startup.)
+[[d1_databases]]
+binding = "DB"
+database_name = "web2js"
+database_id = "bece9dbc-6fa9-48fd-b1f4-53afa7c39b1f"
+
+# Required secrets (set via `npx wrangler secret put <NAME>`):
+#   GEMINI_API_KEY
+#
+# Optional OAuth connector secrets (set via `npx wrangler secret put <NAME>`):
+#   GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET
+#   DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET
+#   SLACK_CLIENT_ID / SLACK_CLIENT_SECRET
+#   NOTION_CLIENT_ID / NOTION_CLIENT_SECRET
+#   MAILCHIMP_CLIENT_ID / MAILCHIMP_CLIENT_SECRET
+#
+# Optional custom domain routing (Cloudflare Workers Custom Domains):
+# routes = [
+#   { pattern = "web2js.com", custom_domain = true },
+#   { pattern = "*.web2js.com", custom_domain = true }
+# ]

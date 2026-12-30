@@ -1,0 +1,6 @@
+{
+  "name": "web2js",
+  "description": "AI website generator and drag-and-drop builder powered by Google Gemini, with instant code export, Cloudflare custom domains, web2js.com subdomains, accounts, and traffic analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
