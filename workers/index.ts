@@ -522,6 +522,19 @@ const D1_SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs (created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_generation_jobs_site ON generation_jobs (site_id, site_slug, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS site_chat_messages (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    site_slug TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'public',
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    text TEXT NOT NULL,
+    timestamp_label TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_site_chat_lookup ON site_chat_messages (site_id, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_site_chat_owner ON site_chat_messages (owner_id, created_at DESC)`,
 ];
 
 const D1_MIGRATION_ALTERS = [
@@ -742,19 +755,18 @@ export default {
         updatedAt: now,
       };
       await upsertJobRecord(env.DB, job);
-      if (env.DB) {
-        ctx.waitUntil(
-          env.DB.prepare(`DELETE FROM generation_jobs WHERE created_at < ?`)
-            .bind(now - JOB_TTL_MS)
-            .run()
-            .catch(() => undefined)
-        );
-      }
 
+      // Throttle D1 progress writes (no crons, no per-request DELETE sweeps) to stay minimal on writes.
+      let lastProgressWriteAt = now;
+      const PROGRESS_WRITE_INTERVAL_MS = 4500;
       const workPromise = runWorkerFreeformBuild(parsed.data, env, async (stage, detail) => {
         job.progress.push({ stage, detail });
-        job.updatedAt = Date.now();
-        await upsertJobRecord(env.DB, job);
+        const tick = Date.now();
+        job.updatedAt = tick;
+        if (tick - lastProgressWriteAt >= PROGRESS_WRITE_INTERVAL_MS) {
+          lastProgressWriteAt = tick;
+          await upsertJobRecord(env.DB, job);
+        }
       })
         .then(async (result) => {
           job.status = 'complete';
@@ -773,6 +785,165 @@ export default {
 
       ctx.waitUntil(workPromise);
       return json({ jobId, siteId: job.siteId || null }, 202, { 'Cache-Control': 'no-store' });
+    }
+
+    // 1d. Batched per-project chat history backed by D1 (minimal reads/writes, zero crons)
+    const chatMatch = path.match(/^\/api\/sites\/([^/]+)\/chat$/);
+    if (chatMatch) {
+      const siteId = decodeURIComponent(chatMatch[1]).trim().slice(0, 100);
+      if (!siteId) return json({ error: 'Invalid site ID.' }, 400);
+
+      if (request.method === 'GET') {
+        if (!env.DB) return json({ ok: true, messages: [] });
+        const rows = await env.DB.prepare(
+          `SELECT id, role, text, timestamp_label, meta_json, created_at
+           FROM site_chat_messages
+           WHERE site_id = ?
+           ORDER BY created_at ASC
+           LIMIT 250`
+        )
+          .bind(siteId)
+          .all<{
+            id: string;
+            role: 'user' | 'assistant';
+            text: string;
+            timestamp_label: string;
+            meta_json: string;
+            created_at: number;
+          }>()
+          .catch(() => ({ results: [] }));
+        const messages = (rows.results || []).map((row) => {
+          let meta: Record<string, unknown> = {};
+          try {
+            meta = JSON.parse(row.meta_json || '{}') as Record<string, unknown>;
+          } catch {
+            meta = {};
+          }
+          return {
+            ...meta,
+            id: row.id,
+            role: row.role,
+            text: row.text,
+            timestamp: row.timestamp_label,
+          };
+        });
+        return json({ ok: true, messages }, 200, { 'Cache-Control': 'no-store' });
+      }
+
+      if (request.method === 'POST') {
+        if (!env.DB) return json({ ok: true, saved: 0 });
+        const body = (await request.json().catch(() => ({}))) as {
+          siteSlug?: string;
+          ownerId?: string;
+          messages?: Array<Record<string, unknown>>;
+        };
+        const siteSlug = String(body.siteSlug || siteId).trim().toLowerCase().slice(0, 64);
+        const ownerId = String(body.ownerId || 'public').trim().slice(0, 128);
+        const list = Array.isArray(body.messages) ? body.messages.slice(0, 50) : [];
+        if (list.length === 0) return json({ ok: true, saved: 0 });
+
+        const baseTs = Date.now();
+        const stmts = list
+          .filter((m) => m && typeof m === 'object' && typeof m.id === 'string' && typeof m.text === 'string')
+          .map((m, idx) => {
+            const msgId = String(m.id).slice(0, 100);
+            const role = m.role === 'user' ? 'user' : 'assistant';
+            const text = String(m.text).slice(0, 8000);
+            const timestampLabel = String(m.timestamp || '').slice(0, 40);
+            const meta: Record<string, unknown> = {};
+            if (typeof m.stepSummary === 'string') meta.stepSummary = m.stepSummary.slice(0, 140);
+            if (Array.isArray(m.highlights)) meta.highlights = m.highlights.slice(0, 8);
+            if (Array.isArray(m.progressSteps)) meta.progressSteps = m.progressSteps.slice(0, 16);
+            if (m.showPreviewCard) meta.showPreviewCard = true;
+            if (m.isError) meta.isError = true;
+            if (typeof m.errorDetail === 'string') meta.errorDetail = m.errorDetail.slice(0, 600);
+            if (typeof m.retryPrompt === 'string') meta.retryPrompt = m.retryPrompt.slice(0, 1200);
+            if (Array.isArray(m.attachments)) {
+              meta.attachments = m.attachments.slice(0, 5).map((a) => {
+                const att = a as Record<string, unknown>;
+                return {
+                  id: String(att.id || '').slice(0, 80),
+                  name: String(att.name || 'file').slice(0, 120),
+                  kind: att.kind === 'image' ? 'image' : 'file',
+                  mimeType: String(att.mimeType || 'application/octet-stream').slice(0, 100),
+                  ...(typeof att.sizeBytes === 'number' ? { sizeBytes: att.sizeBytes } : {}),
+                };
+              });
+            }
+            return env.DB!.prepare(
+              `INSERT INTO site_chat_messages (id, site_id, site_slug, owner_id, role, text, timestamp_label, meta_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 text = excluded.text,
+                 timestamp_label = excluded.timestamp_label,
+                 meta_json = excluded.meta_json`
+            ).bind(
+              msgId,
+              siteId,
+              siteSlug,
+              ownerId,
+              role,
+              text,
+              timestampLabel,
+              JSON.stringify(meta),
+              baseTs + idx
+            );
+          });
+
+        if (stmts.length === 0) return json({ ok: true, saved: 0 });
+        if (typeof env.DB.batch === 'function') {
+          await env.DB.batch(stmts);
+        } else {
+          for (const stmt of stmts) await stmt.run();
+        }
+        return json({ ok: true, saved: stmts.length });
+      }
+
+      if (request.method === 'DELETE') {
+        if (env.DB) {
+          await env.DB.prepare(`DELETE FROM site_chat_messages WHERE site_id = ?`)
+            .bind(siteId)
+            .run()
+            .catch(() => undefined);
+        }
+        return json({ ok: true });
+      }
+    }
+
+    if (path === '/api/chats' && request.method === 'GET') {
+      const ownerId = (url.searchParams.get('ownerId') || '').trim().slice(0, 128);
+      if (!ownerId || !env.DB) return json({ ok: true, threads: [] });
+      const rows = await env.DB.prepare(
+        `SELECT m.site_id, m.site_slug, m.text, m.timestamp_label, m.created_at, s.name AS site_name
+         FROM site_chat_messages m
+         LEFT JOIN sites s ON s.id = m.site_id
+         WHERE m.owner_id = ?
+           AND m.created_at = (
+             SELECT MAX(m2.created_at)
+             FROM site_chat_messages m2
+             WHERE m2.site_id = m.site_id AND m2.owner_id = ?
+           )
+         ORDER BY m.created_at DESC
+         LIMIT 100`
+      )
+        .bind(ownerId, ownerId)
+        .all<{
+          site_id: string;
+          site_slug: string;
+          text: string;
+          timestamp_label: string;
+          created_at: number;
+          site_name?: string | null;
+        }>()
+        .catch(() => ({ results: [] }));
+      const threads = (rows.results || []).map((row) => ({
+        id: row.site_id,
+        siteId: row.site_id,
+        title: row.site_name || row.site_slug || 'Website project',
+        lastPrompt: row.text.slice(0, 160),
+        updatedAt: row.timestamp_label || new Date(row.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      }));
+      return json({ ok: true, threads }, 200, { 'Cache-Control': 'no-store' });
     }
 
     const jobStatusMatch = path.match(/^\/api\/generate\/status\/([^/]+)$/);

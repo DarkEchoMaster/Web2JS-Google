@@ -2595,6 +2595,116 @@ app.delete('/api/sites/:slug/data/:collection/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+// Per-site chat history mirror for AI Studio dev preview (persisted in memory + store.json)
+const siteChatStore = new Map<
+  string,
+  Array<{
+    id: string;
+    siteSlug: string;
+    ownerId: string;
+    role: 'user' | 'assistant';
+    text: string;
+    timestamp: string;
+    createdAt: number;
+    meta: Record<string, unknown>;
+  }>
+>();
+
+app.get('/api/sites/:siteId/chat', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const siteId = String(req.params.siteId || '').trim().slice(0, 100);
+  const rows = siteChatStore.get(siteId) || [];
+  const messages = rows.map((r) => ({
+    ...r.meta,
+    id: r.id,
+    role: r.role,
+    text: r.text,
+    timestamp: r.timestamp,
+  }));
+  res.json({ ok: true, messages });
+});
+
+app.post('/api/sites/:siteId/chat', (req, res) => {
+  const siteId = String(req.params.siteId || '').trim().slice(0, 100);
+  if (!siteId) {
+    res.status(400).json({ error: 'Invalid site ID.' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    siteSlug?: string;
+    ownerId?: string;
+    messages?: Array<Record<string, unknown>>;
+  };
+  const siteSlug = String(body.siteSlug || siteId).trim().toLowerCase().slice(0, 64);
+  const ownerId = String(body.ownerId || 'public').trim().slice(0, 128);
+  const list = Array.isArray(body.messages) ? body.messages.slice(0, 50) : [];
+  if (!siteChatStore.has(siteId)) siteChatStore.set(siteId, []);
+  const target = siteChatStore.get(siteId)!;
+  const now = Date.now();
+  let saved = 0;
+  list.forEach((m, idx) => {
+    if (!m || typeof m !== 'object' || typeof m.id !== 'string' || typeof m.text !== 'string') return;
+    const msgId = m.id.slice(0, 100);
+    const meta: Record<string, unknown> = {};
+    if (typeof m.stepSummary === 'string') meta.stepSummary = m.stepSummary.slice(0, 140);
+    if (Array.isArray(m.highlights)) meta.highlights = m.highlights.slice(0, 8);
+    if (Array.isArray(m.progressSteps)) meta.progressSteps = m.progressSteps.slice(0, 16);
+    if (m.showPreviewCard) meta.showPreviewCard = true;
+    if (m.isError) meta.isError = true;
+    if (typeof m.errorDetail === 'string') meta.errorDetail = m.errorDetail.slice(0, 600);
+    if (typeof m.retryPrompt === 'string') meta.retryPrompt = m.retryPrompt.slice(0, 1200);
+    if (Array.isArray(m.attachments)) meta.attachments = m.attachments.slice(0, 5);
+    const entry = {
+      id: msgId,
+      siteSlug,
+      ownerId,
+      role: (m.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: m.text.slice(0, 8000),
+      timestamp: String(m.timestamp || '').slice(0, 40),
+      createdAt: now + idx,
+      meta,
+    };
+    const existingIdx = target.findIndex((x) => x.id === msgId);
+    if (existingIdx >= 0) target[existingIdx] = { ...target[existingIdx], ...entry };
+    else target.push(entry);
+    saved += 1;
+  });
+  if (target.length > 250) target.splice(0, target.length - 250);
+  res.json({ ok: true, saved });
+});
+
+app.delete('/api/sites/:siteId/chat', (req, res) => {
+  const siteId = String(req.params.siteId || '').trim().slice(0, 100);
+  siteChatStore.delete(siteId);
+  res.json({ ok: true });
+});
+
+app.get('/api/chats', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const ownerId = typeof req.query.ownerId === 'string' ? req.query.ownerId.trim().slice(0, 128) : '';
+  if (!ownerId) {
+    res.json({ ok: true, threads: [] });
+    return;
+  }
+  const threads: Array<{ id: string; siteId: string; title: string; lastPrompt: string; updatedAt: string; ts: number }> = [];
+  for (const [siteId, rows] of siteChatStore.entries()) {
+    const owned = rows.filter((r) => r.ownerId === ownerId);
+    if (!owned.length) continue;
+    const latest = owned[owned.length - 1];
+    const pubSite = publishedSites.get(latest.siteSlug);
+    threads.push({
+      id: siteId,
+      siteId,
+      title: pubSite?.name || latest.siteSlug || 'Website project',
+      lastPrompt: latest.text.slice(0, 160),
+      updatedAt: latest.timestamp,
+      ts: latest.createdAt,
+    });
+  }
+  threads.sort((a, b) => b.ts - a.ts);
+  res.json({ ok: true, threads: threads.slice(0, 100).map(({ ts: _ts, ...t }) => t) });
+});
+
 // Public live hosted preview route with opaque-origin CSP sandbox isolation matching Studio preview
 app.get('/s/:slug', (req, res) => {
   const slug = String(req.params.slug || '').toLowerCase();

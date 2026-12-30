@@ -149,3 +149,18 @@ CREATE TABLE IF NOT EXISTS generation_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs (created_at);
 CREATE INDEX IF NOT EXISTS idx_generation_jobs_site ON generation_jobs (site_id, site_slug, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS site_chat_messages (
+  id TEXT PRIMARY KEY,
+  site_id TEXT NOT NULL,
+  site_slug TEXT NOT NULL,
+  owner_id TEXT NOT NULL DEFAULT 'public',
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  text TEXT NOT NULL,
+  timestamp_label TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_site_chat_lookup ON site_chat_messages (site_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_site_chat_owner ON site_chat_messages (owner_id, created_at DESC);

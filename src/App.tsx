@@ -22,6 +22,13 @@ import { buildSingleFileHtml, compileSiteFiles } from './lib/siteCompiler.ts';
 import { STARTER_TEMPLATES } from './lib/templates.ts';
 import { makeSafeId, slugify } from './lib/validation.ts';
 import {
+  deleteSiteChatHistory,
+  fetchChatThreadsFromDb,
+  fetchSiteChatHistory,
+  persistSiteChatMessages,
+  readCachedSiteMessages,
+} from './lib/chatStore.ts';
+import {
   BASE_HOST_DOMAIN,
   HARDCODED_MODEL_ID,
   type NeonAccentId,
@@ -234,6 +241,7 @@ async function pollGenerationJob(
 ): Promise<CompletedGenerationPayload> {
   let lastProgressCount = collectedSteps.length;
   let transientErrors = 0;
+  let pollAttempt = 0;
   const deadline = Date.now() + 240000;
 
   const sleepWithWake = (ms: number) =>
@@ -278,6 +286,7 @@ async function pollGenerationJob(
       }
       statusData = (await pollRes.json()) as typeof statusData;
       transientErrors = 0;
+      pollAttempt += 1;
     } catch (pollErr) {
       if ((pollErr as Error & { fatalJobError?: boolean })?.fatalJobError) {
         throw pollErr;
@@ -288,7 +297,7 @@ async function pollGenerationJob(
           'Still having trouble reaching the server — your build keeps running in the background and will restore automatically once you reconnect.'
         );
       }
-      await sleepWithWake(Math.min(5000, 1800 + transientErrors * 450));
+      await sleepWithWake(Math.min(8000, 2800 + transientErrors * 600));
       continue;
     }
 
@@ -309,7 +318,13 @@ async function pollGenerationJob(
       throw fatal;
     }
 
-    await sleepWithWake(1800);
+    // Gentle adaptive backoff keeps Cloudflare D1 read usage very low while still feeling responsive.
+    const baseDelay = pollAttempt < 3 ? 2500 : pollAttempt < 8 ? 3800 : 5200;
+    const delay =
+      typeof document !== 'undefined' && document.visibilityState !== 'visible'
+        ? Math.max(baseDelay, 8000)
+        : baseDelay;
+    await sleepWithWake(delay);
   }
 
   throw new Error('This build is taking longer than expected — keep this tab open or check back shortly to restore it.');
@@ -432,16 +447,12 @@ export default function App() {
       const list = await fetchUserSites(uid);
       setSites(list);
       setSavedSiteIds(new Set(list.map((s) => s.id)));
-      // Keep published site previews warm on the server so /s/:slug renders smoothly
-      list.filter((s) => s.status === 'published').forEach((s) => {
-        void syncPublishedPreview(s);
-      });
     } catch (err) {
       console.error('Failed to fetch user sites:', err);
     } finally {
       setSitesLoading(false);
     }
-  }, [syncPublishedPreview]);
+  }, []);
 
   const recordChatThread = useCallback(
     (uid: string, siteId: string, title: string, lastPrompt: string) => {
@@ -553,25 +564,29 @@ export default function App() {
       }
 
       const valScore = completed.validation?.score;
-      setStudioMessages((prev) => [
-        ...prev,
-        {
-          id: makeSafeId('asst'),
-          role: 'assistant',
-          stepSummary: restored
-            ? 'Restored completed build'
-            : typeof valScore === 'number'
-            ? `Built & validated (${valScore}%)`
-            : 'Website ready',
-          progressSteps: collectedSteps,
-          text:
-            completed?.reply ||
-            `All done! I put together "${generated.name}" for you. Take a look at the preview and tell me anything you'd like to adjust.`,
-          highlights: completed?.highlights,
-          showPreviewCard: true,
-          timestamp: nowTimeLabel(),
-        },
-      ]);
+      const assistantMsg: StudioMessage = {
+        id: makeSafeId('asst'),
+        role: 'assistant',
+        stepSummary: restored
+          ? 'Restored completed build'
+          : typeof valScore === 'number'
+          ? `Built & validated (${valScore}%)`
+          : 'Website ready',
+        progressSteps: collectedSteps,
+        text:
+          completed?.reply ||
+          `All done! I put together "${generated.name}" for you. Take a look at the preview and tell me anything you'd like to adjust.`,
+        highlights: completed?.highlights,
+        showPreviewCard: true,
+        timestamp: nowTimeLabel(),
+      };
+      setStudioMessages((prev) => [...prev, assistantMsg]);
+      void persistSiteChatMessages({
+        siteId: nextDoc.id,
+        siteSlug: nextDoc.slug,
+        ownerId: targetUser?.uid || nextDoc.ownerId || 'public',
+        messages: [assistantMsg],
+      });
       setStatusMessage(
         restored ? `Restored "${generated.name}"` : `Ready: "${generated.name}"`
       );
@@ -647,18 +662,22 @@ export default function App() {
         if (isFatal) {
           clearActiveJob(meta.jobId);
         }
-        setStudioMessages((prev) => [
-          ...prev,
-          {
-            id: makeSafeId('err'),
-            role: 'assistant',
-            text: isFatal ? 'Build unsuccessful' : 'Waiting to reconnect',
-            isError: true,
-            errorDetail: msg,
-            retryPrompt: meta.prompt || undefined,
-            timestamp: nowTimeLabel(),
-          },
-        ]);
+        const resumeErrMsg: StudioMessage = {
+          id: makeSafeId('err'),
+          role: 'assistant',
+          text: isFatal ? 'Build unsuccessful' : 'Waiting to reconnect',
+          isError: true,
+          errorDetail: msg,
+          retryPrompt: meta.prompt || undefined,
+          timestamp: nowTimeLabel(),
+        };
+        setStudioMessages((prev) => [...prev, resumeErrMsg]);
+        void persistSiteChatMessages({
+          siteId: workingDoc.id,
+          siteSlug: workingDoc.slug,
+          ownerId: targetUser?.uid || workingDoc.ownerId || 'public',
+          messages: [resumeErrMsg],
+        });
         setErrorMessage(msg);
       } finally {
         activeJobPollRef.current = null;
@@ -817,29 +836,38 @@ export default function App() {
             })();
           }
         }
-        setStudioMessages([
-          {
-            id: makeSafeId('msg'),
-            role: 'user',
-            text: prompt,
-            attachments: attachments && attachments.length > 0 ? attachments : undefined,
-            timestamp: nowTimeLabel(),
-          },
-        ]);
+        const userMsg: StudioMessage = {
+          id: makeSafeId('msg'),
+          role: 'user',
+          text: prompt,
+          attachments: attachments && attachments.length > 0 ? attachments : undefined,
+          timestamp: nowTimeLabel(),
+        };
+        setStudioMessages([userMsg]);
+        void persistSiteChatMessages({
+          siteId: workingDoc.id,
+          siteSlug: workingDoc.slug,
+          ownerId: targetUser?.uid || workingDoc.ownerId || 'public',
+          messages: [userMsg],
+        });
       } else {
         if (targetUser) {
           recordChatThread(targetUser.uid, workingDoc.id, workingDoc.name, prompt);
         }
-        setStudioMessages((prev) => [
-          ...prev,
-          {
-            id: makeSafeId('msg'),
-            role: 'user',
-            text: prompt,
-            attachments: attachments && attachments.length > 0 ? attachments : undefined,
-            timestamp: nowTimeLabel(),
-          },
-        ]);
+        const userMsg: StudioMessage = {
+          id: makeSafeId('msg'),
+          role: 'user',
+          text: prompt,
+          attachments: attachments && attachments.length > 0 ? attachments : undefined,
+          timestamp: nowTimeLabel(),
+        };
+        setStudioMessages((prev) => [...prev, userMsg]);
+        void persistSiteChatMessages({
+          siteId: workingDoc.id,
+          siteSlug: workingDoc.slug,
+          ownerId: targetUser?.uid || workingDoc.ownerId || 'public',
+          messages: [userMsg],
+        });
       }
 
       setGenerating(true);
@@ -961,18 +989,22 @@ export default function App() {
         if (isFatal && activeJobId) {
           clearActiveJob(activeJobId);
         }
-        setStudioMessages((prev) => [
-          ...prev,
-          {
-            id: makeSafeId('err'),
-            role: 'assistant',
-            text: activeJobId && !isFatal ? 'Connection interrupted' : 'Build unsuccessful',
-            isError: true,
-            errorDetail: errText,
-            retryPrompt: prompt,
-            timestamp: nowTimeLabel(),
-          },
-        ]);
+        const errMsg: StudioMessage = {
+          id: makeSafeId('err'),
+          role: 'assistant',
+          text: activeJobId && !isFatal ? 'Connection interrupted' : 'Build unsuccessful',
+          isError: true,
+          errorDetail: errText,
+          retryPrompt: prompt,
+          timestamp: nowTimeLabel(),
+        };
+        setStudioMessages((prev) => [...prev, errMsg]);
+        void persistSiteChatMessages({
+          siteId: workingDoc.id,
+          siteSlug: workingDoc.slug,
+          ownerId: targetUser?.uid || workingDoc.ownerId || 'public',
+          messages: [errMsg],
+        });
         setErrorMessage(errText);
       } finally {
         if (activeJobId && activeJobPollRef.current === activeJobId) {
@@ -997,7 +1029,21 @@ export default function App() {
           console.error('Profile sync error:', err);
         }
         setCreditsUsedToday(getCreditsUsedThisMonth(nextUser.uid));
-        setChatThreads(loadChatThreads(nextUser.uid));
+        const localThreads = loadChatThreads(nextUser.uid);
+        setChatThreads(localThreads);
+        void fetchChatThreadsFromDb(nextUser.uid).then((remoteThreads) => {
+          if (!remoteThreads || remoteThreads.length === 0) return;
+          setChatThreads((prev) => {
+            const byId = new Map<string, ChatThreadSummary>();
+            for (const t of prev) byId.set(t.siteId, t);
+            for (const t of remoteThreads) {
+              if (!byId.has(t.siteId)) byId.set(t.siteId, t);
+            }
+            const merged = [...byId.values()];
+            saveChatThreads(nextUser.uid, merged);
+            return merged;
+          });
+        });
         await loadSites(nextUser.uid);
         setActiveSite((prev) =>
           prev.ownerId === 'local' ? { ...prev, ownerId: nextUser.uid } : prev
@@ -1081,15 +1127,47 @@ export default function App() {
     setSites((prev) => [next, ...prev.filter((s) => s.id !== next.id)]);
     recordChatThread(user.uid, next.id, next.name, 'Started a blank workspace');
     setIsDirty(false);
-    setStudioMessages([
-      {
-        id: makeSafeId('init'),
-        role: 'assistant',
-        text: "Fresh workspace ready! Tell me what you'd like to build, or tap + to upload images and files.",
-        timestamp: nowTimeLabel(),
-      },
-    ]);
+    const initMsg: StudioMessage = {
+      id: makeSafeId('init'),
+      role: 'assistant',
+      text: "Fresh workspace ready! Tell me what you'd like to build, or tap + to upload images and files.",
+      timestamp: nowTimeLabel(),
+    };
+    setStudioMessages([initMsg]);
+    void persistSiteChatMessages({
+      siteId: next.id,
+      siteSlug: next.slug,
+      ownerId: user.uid,
+      messages: [initMsg],
+    });
     setScreen('studio');
+  }
+
+  function openSiteWithChat(site: WebsiteDocument) {
+    setActiveSite(site);
+    setIsDirty(false);
+    setStatusMessage(null);
+    setErrorMessage(null);
+    const hasSiteContent = site.blocks.length > 0 || site.htmlCode.trim().length > 100;
+    const fallbackMessage: StudioMessage = {
+      id: makeSafeId('open'),
+      role: 'assistant',
+      stepSummary: hasSiteContent ? 'Website ready' : 'Draft ready — send a prompt to build',
+      text: hasSiteContent
+        ? `I opened "${site.name}" for you. Tell me what you'd like to update, or jump into Preview and Publish below.`
+        : `I opened your draft "${site.name}". Send a prompt or attach files below to build it now.`,
+      showPreviewCard: hasSiteContent,
+      timestamp: nowTimeLabel(),
+    };
+    const cached = readCachedSiteMessages(site.id);
+    setStudioMessages(cached.length > 0 ? cached : [fallbackMessage]);
+    setScreen('studio');
+    // Single-read fetch from D1 (deduped per site per session in chatStore.ts).
+    void fetchSiteChatHistory(site.id, site.slug).then((history) => {
+      if (history.length > 0) {
+        setStudioMessages(history);
+      }
+    });
   }
 
   function handleUpdateSite(updater: (prev: WebsiteDocument) => WebsiteDocument) {
@@ -1346,6 +1424,7 @@ export default function App() {
       body: JSON.stringify({ slug: site.slug }),
     }).catch(() => undefined);
     await deleteSiteRecord(site.id, site.slug);
+    void deleteSiteChatHistory(site.id);
     await loadSites(authed.uid);
     if (activeSite.id === site.id) {
       setActiveSite(createBlankDraft());
@@ -1601,28 +1680,7 @@ export default function App() {
                 loading={sitesLoading}
                 onNewProject={() => setScreen('home')}
                 onOpenProject={(site) => {
-                  setActiveSite(site);
-                  setIsDirty(false);
-                  setStatusMessage(null);
-                  setErrorMessage(null);
-                  void syncPublishedPreview(site);
-                  setStudioMessages([
-                    {
-                      id: makeSafeId('open'),
-                      role: 'assistant',
-                      stepSummary:
-                        site.blocks.length > 0 || site.htmlCode.trim().length > 100
-                          ? 'Website ready'
-                          : 'Draft ready — send a prompt to build',
-                      text:
-                        site.blocks.length > 0 || site.htmlCode.trim().length > 100
-                          ? `I opened "${site.name}" for you. Tell me what you'd like to update, or jump into Preview and Publish below.`
-                          : `I opened your draft "${site.name}". Send a prompt or attach files below to build it now.`,
-                      showPreviewCard: site.blocks.length > 0 || site.htmlCode.trim().length > 100,
-                      timestamp: nowTimeLabel(),
-                    },
-                  ]);
-                  setScreen('studio');
+                  openSiteWithChat(site);
                   if (site.blocks.length === 0 && site.htmlCode.trim().length <= 100) {
                     void checkLatestBackendJobForSite(site, user);
                   }
@@ -1648,10 +1706,15 @@ export default function App() {
                 onOpenThread={(thread) => {
                   const found = sites.find((s) => s.id === thread.siteId);
                   if (found) {
-                    setActiveSite(found);
-                    void syncPublishedPreview(found);
+                    openSiteWithChat(found);
+                  } else {
+                    const cached = readCachedSiteMessages(thread.siteId);
+                    if (cached.length > 0) setStudioMessages(cached);
+                    void fetchSiteChatHistory(thread.siteId, '').then((history) => {
+                      if (history.length > 0) setStudioMessages(history);
+                    });
+                    setScreen('studio');
                   }
-                  setScreen('studio');
                 }}
               />
             )}
