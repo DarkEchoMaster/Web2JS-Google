@@ -1,9 +1,12 @@
-name = "web2js"
+name = "web2js-google"
 main = "workers/index.ts"
 compatibility_date = "2026-01-01"
 
-# Serve the built Vite React SPA directly from Cloudflare Workers Static Assets
-# (also compatible with Cloudflare Pages via functions/api/[[path]].ts).
+# Matches Cloudflare Workers Builds settings:
+#   Project name:    web2js-google
+#   Build command:   bun run build
+#   Deploy command:  npx wrangler deploy
+#   Preview command: npx wrangler preview
 [assets]
 directory = "./dist"
 binding = "ASSETS"
@@ -16,8 +19,9 @@ EDGE_CNAME_TARGET = "edge.web2js.com"
 # Optional comma-separated IPv4 addresses for apex A-record domain verification.
 # Example: EDGE_A_RECORDS = "198.51.100.10,198.51.100.11"
 EDGE_A_RECORDS = ""
-# Public origin URL used to construct exact OAuth callback redirect_uri values.
-APP_URL = "https://web2js.com"
+# Optional fixed public origin for OAuth callbacks. Leave unset so both
+# *.workers.dev preview builds and custom domains automatically use request origin.
+# APP_URL = "https://web2js.com"
 
 # Initialize schema.sql on the bound D1 database:
 #   npx wrangler d1 execute web2js --local --file=./schema.sql

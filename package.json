@@ -11,6 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "cf:dev": "wrangler dev",
+    "cf:preview": "wrangler preview",
     "cf:deploy": "npm run build && wrangler deploy",
     "cf:d1:init:local": "wrangler d1 execute web2js --local --file=./schema.sql",
     "cf:d1:init:remote": "wrangler d1 execute web2js --remote --file=./schema.sql"
