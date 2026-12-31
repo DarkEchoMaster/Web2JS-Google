@@ -399,7 +399,7 @@ function servePublishedHtml(html: string): Response {
   });
 }
 
-const D1_SCHEMA_STATEMENTS = [
+const D1_TABLE_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
@@ -434,9 +434,6 @@ const D1_SCHEMA_STATEMENTS = [
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     published_at TEXT
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_sites_owner ON sites (owner_id, updated_at DESC)`,
-  `CREATE INDEX IF NOT EXISTS idx_sites_status_slug ON sites (status, slug)`,
-  `CREATE INDEX IF NOT EXISTS idx_sites_custom_domain ON sites (custom_domain) WHERE custom_domain != ''`,
   `CREATE TABLE IF NOT EXISTS custom_domains (
     domain TEXT PRIMARY KEY,
     site_slug TEXT NOT NULL,
@@ -449,7 +446,6 @@ const D1_SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_custom_domains_site ON custom_domains (site_id)`,
   `CREATE TABLE IF NOT EXISTS analytics_days (
     day_key TEXT NOT NULL,
     site_slug TEXT NOT NULL,
@@ -472,7 +468,6 @@ const D1_SCHEMA_STATEMENTS = [
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_site_collections_lookup ON site_collections (site_slug, collection, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS oauth_pending_states (
     state_key TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
@@ -480,7 +475,6 @@ const D1_SCHEMA_STATEMENTS = [
     expires_at INTEGER NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_pending_states (expires_at)`,
   `CREATE TABLE IF NOT EXISTS oauth_sessions (
     session_id TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
@@ -494,7 +488,6 @@ const D1_SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expiry ON oauth_sessions (expires_at)`,
   `CREATE TABLE IF NOT EXISTS oauth_connections (
     session_id TEXT NOT NULL,
     provider TEXT NOT NULL,
@@ -520,8 +513,6 @@ const D1_SCHEMA_STATEMENTS = [
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs (created_at)`,
-  `CREATE INDEX IF NOT EXISTS idx_generation_jobs_site ON generation_jobs (site_id, site_slug, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS site_chat_messages (
     id TEXT PRIMARY KEY,
     site_id TEXT NOT NULL,
@@ -533,14 +524,27 @@ const D1_SCHEMA_STATEMENTS = [
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_site_chat_lookup ON site_chat_messages (site_id, created_at ASC)`,
-  `CREATE INDEX IF NOT EXISTS idx_site_chat_owner ON site_chat_messages (owner_id, created_at DESC)`,
 ];
 
+// Run BEFORE creating indexes so pre-existing D1 tables missing newer columns migrate cleanly.
 const D1_MIGRATION_ALTERS = [
   `ALTER TABLE generation_jobs ADD COLUMN site_id TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE generation_jobs ADD COLUMN site_slug TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE generation_jobs ADD COLUMN error_detail TEXT`,
+];
+
+const D1_INDEX_STATEMENTS = [
+  `CREATE INDEX IF NOT EXISTS idx_sites_owner ON sites (owner_id, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sites_status_slug ON sites (status, slug)`,
+  `CREATE INDEX IF NOT EXISTS idx_sites_custom_domain ON sites (custom_domain) WHERE custom_domain != ''`,
+  `CREATE INDEX IF NOT EXISTS idx_custom_domains_site ON custom_domains (site_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_site_collections_lookup ON site_collections (site_slug, collection, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_pending_states (expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expiry ON oauth_sessions (expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs (created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_generation_jobs_site ON generation_jobs (site_id, site_slug, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_site_chat_lookup ON site_chat_messages (site_id, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_site_chat_owner ON site_chat_messages (owner_id, created_at DESC)`,
 ];
 
 const JOB_TTL_MS = 2 * 60 * 60 * 1000;
@@ -561,38 +565,60 @@ interface WorkerJobRecord {
 const memoryJobsFallback = new Map<string, WorkerJobRecord>();
 
 async function upsertJobRecord(db: D1Database | undefined, job: WorkerJobRecord): Promise<void> {
-  if (!db) {
-    memoryJobsFallback.set(job.id, job);
-    return;
+  // Always keep memory fallback warm in case of transient D1 replica lag inside the same isolate.
+  memoryJobsFallback.set(job.id, { ...job, progress: [...job.progress] });
+  if (!db) return;
+  try {
+    await db
+      .prepare(
+        `INSERT INTO generation_jobs (id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           progress_json = excluded.progress_json,
+           result_json = excluded.result_json,
+           error_message = excluded.error_message,
+           error_detail = excluded.error_detail,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        job.id,
+        job.siteId,
+        job.siteSlug,
+        job.status,
+        JSON.stringify(job.progress),
+        job.result ? JSON.stringify(job.result) : null,
+        job.error || null,
+        job.detail || null,
+        job.createdAt,
+        job.updatedAt
+      )
+      .run();
+  } catch {
+    // Legacy-schema fallback if an older D1 table hasn't finished column migration yet.
+    await db
+      .prepare(
+        `INSERT INTO generation_jobs (id, status, progress_json, result_json, error_message, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           progress_json = excluded.progress_json,
+           result_json = excluded.result_json,
+           error_message = excluded.error_message,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        job.id,
+        job.status,
+        JSON.stringify(job.progress),
+        job.result ? JSON.stringify(job.result) : null,
+        job.detail || job.error || null,
+        job.createdAt,
+        job.updatedAt
+      )
+      .run()
+      .catch(() => undefined);
   }
-  await db
-    .prepare(
-      `INSERT INTO generation_jobs (id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         status = excluded.status,
-         progress_json = excluded.progress_json,
-         result_json = excluded.result_json,
-         error_message = excluded.error_message,
-         error_detail = excluded.error_detail,
-         updated_at = excluded.updated_at`
-    )
-    .bind(
-      job.id,
-      job.siteId,
-      job.siteSlug,
-      job.status,
-      JSON.stringify(job.progress),
-      job.result ? JSON.stringify(job.result) : null,
-      job.error || null,
-      job.detail || null,
-      job.createdAt,
-      job.updatedAt
-    )
-    .run()
-    .catch(() => {
-      memoryJobsFallback.set(job.id, job);
-    });
 }
 
 function rowToJobRecord(row: Record<string, unknown>): WorkerJobRecord {
@@ -634,16 +660,21 @@ function ensureD1Schema(db: D1Database | undefined): Promise<boolean> {
   if (!d1SchemaInitPromise) {
     d1SchemaInitPromise = (async () => {
       try {
+        // Phase 1: Create all tables.
         if (typeof db.batch === 'function') {
-          await db.batch(D1_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+          await db.batch(D1_TABLE_STATEMENTS.map((sql) => db.prepare(sql)));
         } else {
-          for (const sql of D1_SCHEMA_STATEMENTS) {
+          for (const sql of D1_TABLE_STATEMENTS) {
             await db.prepare(sql).run();
           }
         }
-        // Best-effort migrations for pre-existing generation_jobs tables created without site columns.
+        // Phase 2: Migrate pre-existing tables BEFORE creating indexes on newer columns.
         for (const alterSql of D1_MIGRATION_ALTERS) {
           await db.prepare(alterSql).run().catch(() => undefined);
+        }
+        // Phase 3: Create indexes individually so one warning never blocks the rest.
+        for (const idxSql of D1_INDEX_STATEMENTS) {
+          await db.prepare(idxSql).run().catch(() => undefined);
         }
         return true;
       } catch {
@@ -951,13 +982,24 @@ export default {
       const jobId = decodeURIComponent(jobStatusMatch[1]);
       let job: WorkerJobRecord | null = null;
       if (env.DB) {
-        const row = await env.DB.prepare(
-          `SELECT id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at
-           FROM generation_jobs WHERE id = ? LIMIT 1`
-        )
-          .bind(jobId)
-          .first<Record<string, unknown>>()
-          .catch(() => null);
+        let row: Record<string, unknown> | null = null;
+        try {
+          row = await env.DB.prepare(
+            `SELECT id, site_id, site_slug, status, progress_json, result_json, error_message, error_detail, created_at, updated_at
+             FROM generation_jobs WHERE id = ? LIMIT 1`
+          )
+            .bind(jobId)
+            .first<Record<string, unknown>>();
+        } catch {
+          // Legacy-schema fallback if an older D1 table lacks site_id / site_slug / error_detail.
+          row = await env.DB.prepare(
+            `SELECT id, status, progress_json, result_json, error_message, created_at, updated_at
+             FROM generation_jobs WHERE id = ? LIMIT 1`
+          )
+            .bind(jobId)
+            .first<Record<string, unknown>>()
+            .catch(() => null);
+        }
         if (row) job = rowToJobRecord(row);
       }
       if (!job) {

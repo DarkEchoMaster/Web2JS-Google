@@ -241,6 +241,7 @@ async function pollGenerationJob(
 ): Promise<CompletedGenerationPayload> {
   let lastProgressCount = collectedSteps.length;
   let transientErrors = 0;
+  let notFoundRetries = 0;
   let pollAttempt = 0;
   const deadline = Date.now() + 240000;
 
@@ -277,8 +278,14 @@ async function pollGenerationJob(
         cache: 'no-store',
       });
       if (pollRes.status === 404) {
+        notFoundRetries += 1;
+        if (notFoundRetries <= 2) {
+          await sleepWithWake(1200 * notFoundRetries);
+          continue;
+        }
         const fatal = new Error('Your build session expired or was interrupted by a restart. Please tap Retry.');
-        (fatal as Error & { fatalJobError?: boolean }).fatalJobError = true;
+        (fatal as Error & { fatalJobError?: boolean; jobNotFound?: boolean }).fatalJobError = true;
+        (fatal as Error & { fatalJobError?: boolean; jobNotFound?: boolean }).jobNotFound = true;
         throw fatal;
       }
       if (!pollRes.ok) {
@@ -286,6 +293,7 @@ async function pollGenerationJob(
       }
       statusData = (await pollRes.json()) as typeof statusData;
       transientErrors = 0;
+      notFoundRetries = 0;
       pollAttempt += 1;
     } catch (pollErr) {
       if ((pollErr as Error & { fatalJobError?: boolean })?.fatalJobError) {
@@ -657,10 +665,17 @@ export default function App() {
         });
         clearActiveJob(meta.jobId);
       } catch (err) {
-        const isFatal = Boolean((err as Error & { fatalJobError?: boolean })?.fatalJobError);
+        const errFlags = err as Error & { fatalJobError?: boolean; jobNotFound?: boolean };
+        const isFatal = Boolean(errFlags?.fatalJobError);
+        const isStaleNotFound = Boolean(errFlags?.jobNotFound);
         const msg = err instanceof Error ? err.message : 'Could not resume your build right now.';
         if (isFatal) {
           clearActiveJob(meta.jobId);
+        }
+        // Silently discard expired auto-resume entries instead of showing a scary error card on reload.
+        if (isStaleNotFound) {
+          setStatusMessage(null);
+          return;
         }
         const resumeErrMsg: StudioMessage = {
           id: makeSafeId('err'),
